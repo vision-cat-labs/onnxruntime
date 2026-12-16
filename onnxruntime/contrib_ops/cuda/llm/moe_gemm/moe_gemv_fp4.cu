@@ -1020,9 +1020,19 @@ void LaunchMoeGemvFp4RawNPacked(
         constexpr int kBlockCols = kWarps * 32 / (kKLanes / 2) * kDecodeColsPerThread;
         const dim3 decode_grid(static_cast<unsigned>(expanded_num_rows),
                                static_cast<unsigned>((n + kBlockCols - 1) / kBlockCols));
-        const auto launch_bias = [&](auto bias_tag) {
-          constexpr bool kEnableBias = decltype(bias_tag)::value;
-          auto kernel = MoeGemvFp4DecodeKernel<T, FusedSwiGlu, kEnableBias, kKLanes, kWarps, kBatch, kMinBlocks>;
+        const auto launch_bias = [&](auto k_lanes_tag,
+                             auto kernel_warps_tag,
+                             auto kernel_batch_tag,
+                             auto kernel_min_blocks_tag,
+                             auto bias_tag) {
+         constexpr int kKernelKLanes = decltype(k_lanes_tag)::value;
+         constexpr int kKernelWarps = decltype(kernel_warps_tag)::value;
+         constexpr int kKernelBatch = decltype(kernel_batch_tag)::value;
+         constexpr int kKernelMinBlocks = decltype(kernel_min_blocks_tag)::value;
+         constexpr bool kEnableBias = decltype(bias_tag)::value;
+         auto kernel = MoeGemvFp4DecodeKernel<
+                        T, FusedSwiGlu, kEnableBias,
+                        kKernelKLanes, kKernelWarps, kKernelBatch, kKernelMinBlocks>;
           // PTX compiled below SM90 has an empty decode body, even when JIT-loaded on SM90+.
           // Image selection depends on the device SM; refresh when a thread switches architectures.
           static thread_local int cached_sm = -1;
@@ -1038,7 +1048,7 @@ void LaunchMoeGemvFp4RawNPacked(
           if (programmatic_dependent_launch && Fp4MoeGemvUsePdl() && pdl_supported) {
             cudaLaunchConfig_t config{};
             config.gridDim = decode_grid;
-            config.blockDim = dim3(kWarps * 32);
+            config.blockDim = dim3(kKernelWarps * 32);
             config.dynamicSmemBytes = decode_smem;
             config.stream = stream;
             cudaLaunchAttribute attribute[1]{};
@@ -1059,7 +1069,7 @@ void LaunchMoeGemvFp4RawNPacked(
             (void)cudaGetLastError();
             pdl_supported = false;
           }
-          kernel<<<decode_grid, kWarps * 32, decode_smem, stream>>>(
+          kernel<<<decode_grid, kKernelWarps * 32, decode_smem, stream>>>(
               act, weight, block_scales, global_scales, bias, out,
               expert_first_token_offset, permuted_row_to_expert, num_experts,
               weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
@@ -1068,9 +1078,11 @@ void LaunchMoeGemvFp4RawNPacked(
           return true;
         };
         if (bias != nullptr) {
-          return launch_bias(std::true_type{});
+            return launch_bias(k_lanes, warps_tag, batch_tag, min_blocks_tag,
+                               std::true_type{});
         } else {
-          return launch_bias(std::false_type{});
+            return launch_bias(k_lanes, warps_tag, batch_tag, min_blocks_tag,
+                               std::false_type{});
         }
       };
       bool launched;
